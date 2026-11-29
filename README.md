@@ -27,7 +27,7 @@ This repository solves that by mapping a Python backend directly to X's internal
 - **No Official API Required:** Runs entirely on session cookies (`auth_token` and `ct0`).
 - **Fully Stateless / Multi-Account:** Credentials are passed per-request — no env vars for secrets. One deployment supports any number of X accounts.
 - **Browser Fingerprinting:** Uses `curl_cffi` to mimic real Chrome (Chrome 136+) TLS patterns to bypass JA3/JA4 checks.
-- **Dynamic Session Extraction:** Auto-scrapes X's JavaScript bundles on startup to find the current `createTweetMutation` id and the `x-client-transaction-id` signing script.
+- **Dynamic Session Extraction:** Auto-scrapes X's JavaScript bundles on startup to find the current `CreateTweet` mutation id and the `x-client-transaction-id` signing script (recognised by content, since X's chunk names are opaque hashes).
 - **Resilient Scrape Retry Logic:** Failed bundle scrapes back off for 60 seconds before retrying — prevents retry storms on restricted networks (e.g. Render free tier).
 - **Advanced Header Management:** Dynamically generates `x-client-transaction-id` and maintains a stable `x-client-uuid` per session.
 - **Actionable Error Handling:** Cleans up ambiguous X API errors into readable flags (`AUTH_EXPIRED`, `RATE_LIMIT`, `DUPLICATE_TWEET`, `AUTOMATION_DETECTED`).

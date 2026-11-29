@@ -55,17 +55,34 @@ BEARER = "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk
 # ── Dynamic GraphQL config ──────────────────────────────────────────
 # X's web client (abs.twimg.com/x-web) posts through a persisted Relay
 # mutation. Its id, and the script that signs x-client-transaction-id, are
-# scraped from X's JS at runtime. The fallback is the last id seen there.
-ASSETS_URL = "https://abs.twimg.com/x-web/x-web/assets/"
+# scraped from X's JS at runtime.
+#
+# X ships its chunks under opaque hashed names (assets/ClwDaLM7.js), so nothing
+# can be found by file name. Instead the scraper follows every `assets/<name>.js`
+# reference from the page's entry script and recognises the two files it needs
+# by CONTENT: the chunk holding the CreateTweet params, and the chunk holding
+# the obfuscated key-byte reads (`e[35],16`) that the signer needs.
+WEB_BASE = "https://abs.twimg.com/x-web/x-web/"
 GRAPHQL_URL = "https://api.x.com/graphql"
-CREATE_TWEET_OP = "createTweetMutation"
-FALLBACK_QUERY_ID = "CQg_EnWgzRTsnDVd7FFZJw"
-# Lazy chunks the composer has been bundled into, checked in order
-COMPOSER_CHUNKS = ("media-upload-button", "tweet-composer-slot", "schedule-button")
+# The operation was called createTweetMutation until X's late-2026 deploy
+CREATE_TWEET_OP_DEFAULT = "CreateTweet"
+# Last id seen in X's JS; only used when scraping has never succeeded
+FALLBACK_QUERY_ID = "zwIl3gzlDzG3cQHr9V4fZg"
 CREATE_TWEET_RE = re.compile(
-    r'params:\{id:[`"]([\w-]+)[`"],metadata:\{\},name:[`"]createTweetMutation[`"]'
+    r'params:\{id:[`"]([\w-]+)[`"],metadata:\{\},name:[`"]([cC]reateTweet(?:Mutation)?)[`"]'
     r',operationKind:[`"]mutation[`"],text:null(?:,providedVariables:\{([^}]*)\})?'
 )
+ENTRY_SCRIPT_RE = re.compile(
+    r"https://abs\.twimg\.com/x-web/x-web/((?:assets/)?[\w.-]+\.js)"
+)
+CHUNK_REF_RE = re.compile(r"(?:\./)?assets/([\w-]+\.js)")
+# The signer reads its key-byte positions out of the script with this pattern
+# (same one the xclienttransaction library uses). The right script has several.
+KEY_INDEX_RE = re.compile(r"\(\w\[(\d{1,2})\],\s*16\)")
+MIN_KEY_INDICES = 3
+MAX_CHUNKS = 2500
+SCRAPE_CONCURRENCY = 16
+SCRAPE_BUDGET_SECONDS = 90
 
 # Relay "provided variables" the mutation declares. The web client sends one
 # per declared name; they only switch optional fields of the response.
@@ -75,123 +92,188 @@ PROVIDED_VARIABLES = {
     "__relay_internal__pv__xclientsfeaturestranslationnoteautotranslationenabledrelayprovider": False,
     "__relay_internal__pv__xclientsfeaturestranslationgroktranslatedpostenabledrelayprovider": True,
     "__relay_internal__pv__liveeventpostcontextenabledrelayprovider": False,
-    "__relay_internal__pv__sportspostcontextenabledrelayprovider": False,
+    "__relay_internal__pv__xclientsfeaturestweetsportspostcontextenabledrelayprovider": False,
+    "__relay_internal__pv__replydownvoteenabledrelayprovider": False,
+    "__relay_internal__pv__postctafetchenabledrelayprovider": False,
 }
+
+
+class _Transaction(ClientTransaction):
+    """ClientTransaction that only reads the four animation SVGs.
+
+    The library selects `[id^='loading-x-anim']`, which now also matches a
+    <style> tag and a wrapper <div> on x.com's page and shifts every index.
+    """
+
+    def get_frames(self, home_page_response):
+        frames = home_page_response.select("svg[id^='loading-x-anim-']")
+        return frames or super().get_frames(home_page_response)
+
 
 # In-memory cache
 _query_id: str | None = None
+_create_tweet_op: str = CREATE_TWEET_OP_DEFAULT
 _provided_names: list[str] = []
 _transaction_ctx: ClientTransaction | None = None
+_sign_script: str | None = None
 _cache_ts: float = 0
 _last_scrape_attempt: float = 0
 _last_scrape_error: str | None = None
+_scrape_lock = asyncio.Lock()
 CACHE_TTL = 3600  # 1 hour
-SCRAPE_RETRY_COOLDOWN = 60  # seconds to wait after a failed scrape before retrying
+# A scrape walks ~900 chunks, so don't repeat a failed one every minute
+SCRAPE_RETRY_COOLDOWN = 300
 
 
-def _asset_names(text: str, prefix: str) -> list[str]:
-    """Hashed asset filenames like `sign.o-DInG6T4Q.js` referenced in text."""
-    found = re.findall(rf"(?<![\w.-])({re.escape(prefix)}-[\w-]{{8}}\.js)", text)
-    return list(dict.fromkeys(found))
+def _entry_scripts(html: str) -> list[str]:
+    """Entry script paths (relative to WEB_BASE) the page links."""
+    return list(dict.fromkeys(ENTRY_SCRIPT_RE.findall(html)))
+
+
+def _chunk_refs(text: str) -> list[str]:
+    """Chunk file names (assets/<name>.js) referenced by a script."""
+    return list(dict.fromkeys(CHUNK_REF_RE.findall(text)))
+
+
+def _find_create_tweet(text: str):
+    """The CreateTweet params in a chunk: (query_id, operation, provided names)."""
+    match = CREATE_TWEET_RE.search(text)
+    if not match:
+        return None
+    names = re.findall(r"(__relay_internal__pv__\w+):", match.group(3) or "")
+    return match.group(1), match.group(2), names
+
+
+def _is_signing_script(text: str) -> bool:
+    """True for the chunk the transaction-id signer reads its key bytes from."""
+    return len(KEY_INDEX_RE.findall(text)) >= MIN_KEY_INDICES
 
 
 async def _scrape_gql_config() -> None:
-    """Refresh the createTweetMutation id and the transaction-id context from X's JS."""
-    global _query_id, _provided_names, _transaction_ctx, _cache_ts, _last_scrape_attempt, _last_scrape_error
+    """Refresh the CreateTweet id and the transaction-id context from X's JS."""
+    global _query_id, _create_tweet_op, _provided_names, _transaction_ctx
+    global _sign_script, _cache_ts, _last_scrape_attempt, _last_scrape_error
 
-    if _query_id and _transaction_ctx and (time.time() - _cache_ts) < CACHE_TTL:
+    def fresh() -> bool:
+        return bool(_query_id and _transaction_ctx and (time.time() - _cache_ts) < CACHE_TTL)
+
+    if fresh():
         return
 
-    # If the last scrape attempt failed recently, don't hammer the network
-    now = time.time()
-    if _last_scrape_attempt and (now - _last_scrape_attempt) < SCRAPE_RETRY_COOLDOWN:
-        return
+    # One crawl at a time: concurrent tweets wait for it instead of starting more
+    async with _scrape_lock:
+        if fresh():
+            return
 
-    _last_scrape_attempt = now
-    log.info("Scraping X JS bundles for createTweetMutation + transaction context...")
-    proxies = {"https": PROXY_URL, "http": PROXY_URL} if PROXY_URL else None
+        # If the last scrape attempt failed recently, don't hammer the network
+        now = time.time()
+        if _last_scrape_attempt and (now - _last_scrape_attempt) < SCRAPE_RETRY_COOLDOWN:
+            return
 
-    try:
-        async with AsyncSession(impersonate=BROWSER, proxies=proxies) as s:
+        _last_scrape_attempt = now
+        log.info("Scraping X JS bundles for CreateTweet + transaction context...")
+        proxies = {"https": PROXY_URL, "http": PROXY_URL} if PROXY_URL else None
+        started = time.time()
 
-            async def fetch_asset(name: str) -> str:
-                r = await s.get(ASSETS_URL + name, timeout=15)
-                return r.text if r.status_code == 200 else ""
+        try:
+            async with AsyncSession(impersonate=BROWSER, proxies=proxies) as s:
 
-            # Fetch a public X page to find script URLs
-            resp = await s.get("https://x.com/x", timeout=15)
-            html = resp.text
+                async def fetch(path: str) -> str:
+                    try:
+                        r = await s.get(WEB_BASE + path, timeout=15)
+                    except Exception:
+                        return ""
+                    return r.text if r.status_code == 200 else ""
 
-            # Handle JS redirect
-            if ">document.location =" in html:
-                url = html.split('document.location = "')[1].split('"')[0]
-                resp = await s.get(url, timeout=15)
+                # Fetch a public X page to find the entry script
+                resp = await s.get("https://x.com/x", timeout=15)
                 html = resp.text
 
-            # The page links a few entry chunks. One of them imports
-            # startup-dynamic, which lazy-loads the signing script and composer.
-            entries = list(dict.fromkeys(
-                re.findall(r"https://abs\.twimg\.com/x-web/x-web/assets/([\w.-]+\.js)", html)
-            ))
-            dynamic = ""
-            for entry in entries:
-                names = _asset_names(await fetch_asset(entry), "startup-dynamic")
-                if names:
-                    dynamic = await fetch_asset(names[0])
-                    break
-            if not dynamic:
-                raise RuntimeError(
-                    f"startup-dynamic chunk not found in {len(entries)} entry scripts "
-                    f"(x.com returned {resp.status_code}). X may have changed its web client."
-                )
+                # Handle JS redirect
+                if ">document.location =" in html:
+                    url = html.split('document.location = "')[1].split('"')[0]
+                    resp = await s.get(url, timeout=15)
+                    html = resp.text
 
-            # ── x-client-transaction-id context ──
-            ctx_error = None
-            sign = _asset_names(dynamic, "sign.o")
-            if sign:
-                try:
-                    _transaction_ctx = ClientTransaction(
-                        BeautifulSoup(html, "html.parser"), await fetch_asset(sign[0])
+                entries = _entry_scripts(html)
+                if not entries:
+                    raise RuntimeError(
+                        f"no X entry script found on x.com/x (HTTP {resp.status_code}). "
+                        "X may have changed its web client."
                     )
-                    log.info(f"ClientTransaction initialized from {sign[0]}")
-                except Exception as exc:
-                    ctx_error = f"ClientTransaction init failed: {exc}"
-            else:
-                ctx_error = "sign.o script not found in startup-dynamic"
-            if ctx_error:
-                log.warning(ctx_error)
 
-            # ── createTweetMutation id ──
-            match = None
-            for chunk in COMPOSER_CHUNKS:
-                for name in _asset_names(dynamic, chunk):
-                    match = CREATE_TWEET_RE.search(await fetch_asset(name))
-                    if match:
+                # Walk the chunk graph breadth-first, checking each file's content
+                sem = asyncio.Semaphore(SCRAPE_CONCURRENCY)
+
+                async def bounded(path: str) -> str:
+                    async with sem:
+                        return await fetch(path)
+
+                seen: set[str] = set(entries)
+                frontier = list(entries)
+                found = None  # (query_id, op, names)
+                sign_text = None
+                sign_name = None
+                while frontier and len(seen) < MAX_CHUNKS:
+                    if time.time() - started > SCRAPE_BUDGET_SECONDS:
+                        log.warning("Bundle scrape ran out of time")
                         break
-                if match:
-                    break
+                    texts = await asyncio.gather(*(bounded(p) for p in frontier))
+                    nxt: list[str] = []
+                    for path, text in zip(frontier, texts):
+                        if not text:
+                            continue
+                        if found is None:
+                            found = _find_create_tweet(text)
+                        if sign_text is None and _is_signing_script(text):
+                            sign_text, sign_name = text, path
+                        for ref in _chunk_refs(text):
+                            full = f"assets/{ref}"
+                            if full not in seen:
+                                seen.add(full)
+                                nxt.append(full)
+                    if found and sign_text:
+                        break
+                    frontier = nxt
+                log.info(f"Scanned {len(seen)} X chunks in {time.time() - started:.1f}s")
 
-            if match:
-                _query_id = match.group(1)
-                _provided_names = re.findall(r"(__relay_internal__pv__\w+):", match.group(2) or "")
-                log.info(f"Scraped {CREATE_TWEET_OP}={_query_id}")
-            else:
-                log.warning(f"{CREATE_TWEET_OP} not found in composer chunks, keeping cache/fallback")
+                # ── x-client-transaction-id context ──
+                ctx_error = None
+                if sign_text:
+                    try:
+                        _transaction_ctx = _Transaction(
+                            BeautifulSoup(html, "html.parser"), sign_text
+                        )
+                        _sign_script = sign_name
+                        log.info(f"ClientTransaction initialized from {sign_name}")
+                    except Exception as exc:
+                        ctx_error = f"ClientTransaction init failed: {exc}"
+                else:
+                    ctx_error = "signing script not found in X's chunks"
+                if ctx_error:
+                    log.warning(ctx_error)
 
-            if match and not ctx_error:
-                _last_scrape_error = None
-                _cache_ts = time.time()
-                _last_scrape_attempt = 0  # reset so next cache expiry retries immediately
-            else:
-                _last_scrape_error = ctx_error or f"{CREATE_TWEET_OP} not found in composer chunks"
+                # ── CreateTweet id ──
+                if found:
+                    _query_id, _create_tweet_op, _provided_names = found
+                    log.info(f"Scraped {_create_tweet_op}={_query_id}")
+                else:
+                    log.warning("CreateTweet params not found in X's chunks, keeping cache/fallback")
 
-    except Exception as exc:
-        _last_scrape_error = str(exc)
-        log.warning(f"Bundle scrape failed: {exc}, using fallback")
+                if found and not ctx_error:
+                    _last_scrape_error = None
+                    _cache_ts = time.time()
+                    _last_scrape_attempt = 0  # reset so next cache expiry retries immediately
+                else:
+                    _last_scrape_error = ctx_error or "CreateTweet params not found in X's chunks"
+
+        except Exception as exc:
+            _last_scrape_error = str(exc)
+            log.warning(f"Bundle scrape failed: {exc}, using fallback")
 
 
 async def _get_create_tweet_id(force_refresh: bool = False) -> str:
-    """Return the current createTweetMutation id."""
+    """Return the current CreateTweet id."""
     global _cache_ts, _last_scrape_attempt
 
     if force_refresh:
@@ -202,12 +284,12 @@ async def _get_create_tweet_id(force_refresh: bool = False) -> str:
     if _query_id:
         return _query_id
 
-    log.warning(f"{CREATE_TWEET_OP} id not scraped, using fallback")
+    log.warning("CreateTweet id not scraped, using fallback")
     return FALLBACK_QUERY_ID
 
 
 def _create_tweet_url(query_id: str) -> str:
-    return f"{GRAPHQL_URL}/{query_id}/{CREATE_TWEET_OP}"
+    return f"{GRAPHQL_URL}/{query_id}/{_create_tweet_op}"
 
 
 def _provided_variables() -> dict:
@@ -221,8 +303,12 @@ app = FastAPI(title="X Automation Service")
 
 @app.on_event("startup")
 async def startup():
-    """Pre-warm the queryId cache on deploy so first tweet is fast."""
-    await _scrape_gql_config()
+    """Pre-warm the queryId cache on deploy so first tweet is fast.
+
+    A scrape takes ~15s, so it runs in the background: the server answers
+    health checks straight away and a tweet that arrives meanwhile waits for it.
+    """
+    app.state.warmup = asyncio.create_task(_scrape_gql_config())
 
 
 def require_api_key(x_api_key: str | None = Header(default=None, alias="x-api-key")):
@@ -915,7 +1001,10 @@ async def login_continue(payload: LoginContinueRequest):
 async def health():
     """Health check — reports current cache state without triggering a scrape."""
     return {
-        "status": "ok",
+        # "degraded" = posting may fail: the scraper couldn't read X's JS
+        "status": "degraded" if (_last_scrape_error or not _transaction_ctx) else "ok",
+        "create_tweet_op": _create_tweet_op,
+        "sign_script": _sign_script,
         "create_tweet_query_id": _query_id or FALLBACK_QUERY_ID,
         "query_id_source": "scraped" if _query_id else "fallback",
         "provided_variables": len(_provided_variables()),
